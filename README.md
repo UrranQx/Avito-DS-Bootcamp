@@ -25,27 +25,3 @@ python pack_submission.py submission.csv --candidates test.csv.gz --output submi
 ```
 
 Метрика — средний NDCG@10 по выдачам с действием. Вклад объявления на позиции i равен `target / log₂(i + 1)`, позиции отсчитываются от единицы. В каждой выдаче сумму вкладов делят на сумму при идеальном порядке. При равном прогнозе выше оказывается объявление с лексикографически меньшим `item_id`.
-
-## Эксперименты
-
-Распакованные `train.csv`, `test.csv` и `sample_submission.csv` лежат в `data/`. Установите зависимости и выберите ядро Python из `.venv`.
-
-```powershell
-uv sync --locked --group notebook
-```
-
-| Ноутбук | Эксперимент |
-|---|---|
-| [01_baselines](notebooks/01_baselines.ipynb) | Сравнить `pctr` с правилами на тексте и истории |
-| [02_catboost_ranker](notebooks/02_catboost_ranker.ipynb) | Измерить вклад табличных, текстовых и персональных признаков |
-| [03_objectives](notebooks/03_objectives.ipynb) | Сравнить ранжирование с регрессией на `target / IDCG@10` |
-| [04_personalization](notebooks/04_personalization.ipynb) | Проверить признаки истории по её наличию и давности |
-
-Все эксперименты используют функции из `ranking/`. Проверочные дни 3 и 4 оцениваются отдельно. Для каждого среза модель обучается на более ранних днях.
-
-Чтобы обучить выбранную конфигурацию на полном train и упаковать прогнозы, выполните команды ниже. Параметры `--objective`, `--features` и `--iterations` задают конфигурацию эксперимента.
-
-```powershell
-uv run --locked python train.py --objective ranker --features personalized
-uv run --locked python pack_submission.py submission.csv --candidates data/test.csv --output submission-top10.txt
-```

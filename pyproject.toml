@@ -4,10 +4,6 @@ version = "0.1.0"
 description = "Search result ranking for the Avito DS task"
 requires-python = ">=3.12"
 dependencies = [
-    "catboost",
     "numpy",
     "pandas",
 ]
-
-[dependency-groups]
-notebook = ["ipykernel"]
