@@ -6,5 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "catboost>=1.2.10",
     "numpy",
+    "onnxruntime==1.24.4",
     "pandas",
+    "tokenizers==0.22.2",
 ]
