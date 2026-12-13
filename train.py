@@ -1,33 +1,31 @@
-"""Обучить вариант из 08 на всех днях train и подготовить полный CSV для упаковки."""
+"""Обучить YetiRank из 08 на днях 0-4 и записать прогнозы для всех пар test."""
 
 import argparse
 from pathlib import Path
 
 import pandas as pd
+from catboost import CatBoostRanker
 
 from pack_submission import CANDIDATE_KEY, align_predictions
+from ranking import CACHE, ROOT
+from ranking.experiments import MODEL_FEATURES, build_features
 from ranking.features import load_impressions
-from ranking.model import EXTRA_TYPES, FEATURES, fit_model, predict_scores
-from ranking.semantic import SEMANTIC, semantic_features
-from ranking.text import TEXT_COLUMNS, TitleCorpus
+from ranking.model import EXTRA_TYPES, fit_model, predict_scores
+from ranking.semantic import semantic_features
+from ranking.text import TitleCorpus
 from ranking.validation import training_rows
 
 
-ROOT = Path(__file__).resolve().parent
-CACHE = ROOT / "catboost_info"
-MODEL_FEATURES = FEATURES + TEXT_COLUMNS + SEMANTIC
-
-
-def design(rows, corpus, semantic):
-    features = pd.concat(
-        [rows[FEATURES], corpus.transform(rows), semantic.loc[rows.index]], axis=1
-    )
-    if not features.index.equals(rows.index) or list(features) != MODEL_FEATURES:
-        raise ValueError("Нарушен порядок показов или признаков модели 08")
+def model_features(
+    rows: pd.DataFrame, corpus: TitleCorpus, semantic: pd.DataFrame
+) -> pd.DataFrame:
+    features = build_features(rows, corpus.transform(rows), semantic)
+    if list(features) != MODEL_FEATURES:
+        raise ValueError("Нарушен порядок признаков модели 08")
     return features
 
 
-def train():
+def train() -> tuple[CatBoostRanker, TitleCorpus]:
     rows, _ = load_impressions(
         ROOT / "train.csv.gz", extra_types=EXTRA_TYPES, keep_text=True
     )
@@ -38,16 +36,21 @@ def train():
     semantic = semantic_features(rows, CACHE / "semantic")
     active = training_rows(rows, last_day=4)
     del rows
-    print(f"Обучение на днях 0–4 — {active.search_id.nunique()} выдач, {len(active)} показов.")
-    fit = pd.concat(
-        [active[["search_id", "target"]], design(active, corpus, semantic)], axis=1
+    print(
+        f"Обучаем на {active.search_id.nunique()} выдачах за дни 0-4 ({len(active)} показов)."
+    )
+    examples = pd.concat(
+        [active[["search_id", "target"]], model_features(active, corpus, semantic)],
+        axis=1,
     )
     del active, semantic
-    model = fit_model(fit, features=MODEL_FEATURES, cache_dir=CACHE / "final" / "08_rubert")
+    model = fit_model(
+        examples, features=MODEL_FEATURES, cache_dir=CACHE / "final" / "08_rubert"
+    )
     return model, corpus
 
 
-def predict(model, corpus):
+def predict(model: CatBoostRanker, corpus: TitleCorpus) -> pd.DataFrame:
     test, _ = load_impressions(
         ROOT / "test.csv.gz", extra_types=EXTRA_TYPES, keep_text=True, labeled=False
     )
@@ -55,15 +58,17 @@ def predict(model, corpus):
         raise ValueError("Дни test должны быть позже train")
     semantic = semantic_features(test, CACHE / "semantic", progress=True)
     predictions = test[CANDIDATE_KEY].copy()
-    predictions["score"] = predict_scores(model, design(test, corpus, semantic))
+    predictions["score"] = predict_scores(model, model_features(test, corpus, semantic))
     template = pd.read_csv(
-        ROOT / "sample_submission.csv", usecols=CANDIDATE_KEY, dtype="string",
+        ROOT / "sample_submission.csv",
+        usecols=CANDIDATE_KEY,
+        dtype="string",
         keep_default_na=False,
     )
     return align_predictions(template, predictions)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "submission.csv")
     output = parser.parse_args().output
@@ -72,7 +77,9 @@ def main():
     model, corpus = train()
     submission = predict(model, corpus)
     submission.to_csv(output, index=False, mode="x")
-    print(f"{output} — {len(submission)} пар, {submission.search_id.nunique()} выдач.")
+    print(
+        f"В {output} записано {len(submission)} пар из {submission.search_id.nunique()} выдач."
+    )
 
 
 if __name__ == "__main__":

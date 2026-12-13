@@ -10,7 +10,6 @@ import onnxruntime as ort
 import pandas as pd
 import tokenizers
 
-
 REVISION = "0580fbdeab7db787152458828ac57ac7f157ab90"
 URL = f"https://huggingface.co/TrendHD/rubert-tiny2-int8/resolve/{REVISION}/"
 FILES = {
@@ -24,7 +23,9 @@ DIM = 312
 SEMANTIC = ["rubert_cosine", "title_agreement"]
 
 USER2_REVISION = "4a3caf0c13a10330815441c2408b7b9447f23744"
-USER2_URL = f"https://huggingface.co/onnx-community/USER2-small-ONNX/resolve/{USER2_REVISION}/"
+USER2_URL = (
+    f"https://huggingface.co/onnx-community/USER2-small-ONNX/resolve/{USER2_REVISION}/"
+)
 USER2_FILES = {
     "onnx/model_int8.onnx": "b88a9860391bbd356476f188b8f04e3f1fb6a7d5fcefcdde4769ffd95c74d762",
     "tokenizer.json": "8bdc337bdee65a5fdb697df1ac7453b2ae5c34c105125eac5f68c87827395c4e",
@@ -33,7 +34,7 @@ USER2 = ["user2_cosine", "user2_agreement"]
 USER2_PREFIXES = ("search_query: ", "search_document: ")
 
 
-def prepare_model(folder, url=URL, files=FILES):
+def prepare_model(folder: Path, url: str, files: dict[str, str]) -> None:
     """Запрашивает только отсутствующие публичные файлы зафиксированной ревизии."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -70,31 +71,44 @@ class Encoder:
         )
 
     def pool(self, tokens, mask):
-        state, = self.session.run(["last_hidden_state"], {
-            "input_ids": tokens, "attention_mask": mask, "token_type_ids": np.zeros_like(tokens),
-        })
+        (state,) = self.session.run(
+            ["last_hidden_state"],
+            {
+                "input_ids": tokens,
+                "attention_mask": mask,
+                "token_type_ids": np.zeros_like(tokens),
+            },
+        )
         return state[:, 0, :]
 
-    def encode(self, texts, *, progress=False):
+    def encode(self, texts, *, progress: bool = False) -> np.ndarray:
         """Нормированные векторы. Внутри блока группируем по числу токенов."""
         vectors = np.empty((len(texts), self.dim), dtype=np.float32)
         for start in range(0, len(texts), BLOCK_SIZE):
             if progress and start and start % (32 * BLOCK_SIZE) == 0:
                 print(f"  Обработано {start} из {len(texts)} текстов.", flush=True)
-            batch = self.tokenizer.encode_batch(texts[start:start + BLOCK_SIZE].tolist())
+            batch = self.tokenizer.encode_batch(
+                texts[start : start + BLOCK_SIZE].tolist()
+            )
             ids = [t.ids for t in batch]
             order = sorted(range(len(ids)), key=lambda i: len(ids[i]))
             for offset in range(0, len(order), self.batch_size):
-                group = order[offset:offset + self.batch_size]
-                tokens = np.full((len(group), len(ids[group[-1]])), self.pad_id, dtype=np.int64)
+                group = order[offset : offset + self.batch_size]
+                tokens = np.full(
+                    (len(group), len(ids[group[-1]])), self.pad_id, dtype=np.int64
+                )
                 mask = np.zeros_like(tokens)
                 for j, i in enumerate(group):
-                    tokens[j, :len(ids[i])] = ids[i]
-                    mask[j, :len(ids[i])] = 1
+                    tokens[j, : len(ids[i])] = ids[i]
+                    mask[j, : len(ids[i])] = 1
                 pooled = self.pool(tokens, mask)
-                vectors[start + np.asarray(group)] = pooled / np.linalg.norm(pooled, axis=1, keepdims=True)
+                vectors[start + np.asarray(group)] = pooled / np.linalg.norm(
+                    pooled, axis=1, keepdims=True
+                )
         if not np.isfinite(vectors).all():
-            raise ValueError(f"Невалидный вектор {self.filename}")
+            raise ValueError(
+                f"Вектор {self.filename} содержит пропуски или бесконечность"
+            )
         return vectors
 
 
@@ -105,17 +119,23 @@ class User2Encoder(Encoder):
     prefixes = USER2_PREFIXES
 
     def pool(self, tokens, mask):
-        state, = self.session.run(["last_hidden_state"], {
-            "input_ids": tokens, "attention_mask": mask,
-        })
+        (state,) = self.session.run(
+            ["last_hidden_state"],
+            {
+                "input_ids": tokens,
+                "attention_mask": mask,
+            },
+        )
         # После L2-нормировки сумма и среднее по непустым позициям эквивалентны.
         return np.einsum("ijk,ij->ik", state, mask.astype(np.float32))
 
 
-def similarities(rows, encoder, *, progress=False):
+def similarities(
+    rows: pd.DataFrame, encoder: Encoder, *, progress: bool = False
+) -> np.ndarray:
     """Косинус с запросом и средний косинус с другими непустыми заголовками."""
     parts = []
-    for col, prefix in zip(("query", "title"), encoder.prefixes):
+    for col, prefix in zip(("query", "title"), encoder.prefixes, strict=True):
         text = rows[col].str.strip().replace("", pd.NA)
         parts.append(prefix + text if prefix else text)
     codes, unique = pd.factorize(pd.concat(parts, ignore_index=True), sort=False)
@@ -135,36 +155,65 @@ def similarities(rows, encoder, *, progress=False):
         vec = vectors[t[ix]]
         result[ix, 0] = np.einsum("ij,ij->i", vectors[q[ix]], vec)
         others = sums[groups[ix]] - vec
-        result[ix, 1] = np.einsum("ij,ij->i", others, vec) / np.maximum(counts[groups[ix]] - 1, 1)
+        result[ix, 1] = np.einsum("ij,ij->i", others, vec) / np.maximum(
+            counts[groups[ix]] - 1, 1
+        )
     result[(q < 0) | (t < 0), 0] = np.nan
     result[(t < 0) | (counts[groups] < 2), 1] = np.nan
     return result
 
 
-def semantic_features(data, folder, *, model="rubert", progress=False):
-    """Вычисляет признаки по дням. В кэше только два числа на показ, без текстов."""
-    folder = Path(folder)
+def _encoder_settings(model: str, folder: Path):
     if model == "rubert":
-        factory, columns = Encoder, SEMANTIC
-        # Сохраняем ключ кэша 08.
-        config = (REVISION, ort.__version__, tokenizers.__version__, MAX_LENGTH, BATCH_SIZE, BLOCK_SIZE, "v1")
+        encoder_type, columns = Encoder, SEMANTIC
+        config = (
+            REVISION,
+            ort.__version__,
+            tokenizers.__version__,
+            MAX_LENGTH,
+            BATCH_SIZE,
+            BLOCK_SIZE,
+            "v1",
+        )
     elif model == "user2":
-        factory, columns = User2Encoder, USER2
+        encoder_type, columns = User2Encoder, USER2
         folder = folder / "user2-small"
-        config = (USER2_REVISION, ort.__version__, tokenizers.__version__, MAX_LENGTH,
-                  factory.batch_size, BLOCK_SIZE, factory.prefixes, "mean-l2-v1")
+        config = (
+            USER2_REVISION,
+            ort.__version__,
+            tokenizers.__version__,
+            MAX_LENGTH,
+            encoder_type.batch_size,
+            BLOCK_SIZE,
+            encoder_type.prefixes,
+            "mean-l2-v1",
+        )
     else:
         raise ValueError(f"Неизвестная модель {model}")
+    return encoder_type, columns, folder, config
+
+
+def _cache_path(folder: Path, day: int, rows: pd.DataFrame, config: tuple) -> Path:
+    digest = sha256(repr(config).encode())
+    digest.update(pd.util.hash_pandas_object(rows, index=False).to_numpy().tobytes())
+    return folder / f"day{day}-{digest.hexdigest()}.npy"
+
+
+def semantic_features(
+    data: pd.DataFrame, folder: Path, *, model: str = "rubert", progress: bool = False
+) -> pd.DataFrame:
+    """Сохраняем по дням только два признака на показ, без исходных текстов."""
+    encoder_type, columns, folder, config = _encoder_settings(model, Path(folder))
     folder.mkdir(parents=True, exist_ok=True)
     encoder = None
     result = pd.DataFrame(np.nan, index=data.index, columns=columns, dtype="float32")
-    for day, rows in data[["day", "search_id", "query", "title"]].groupby("day", sort=True):
-        digest = sha256(repr(config).encode())
-        digest.update(pd.util.hash_pandas_object(rows, index=False).to_numpy().tobytes())
-        path = folder / f"day{day}-{digest.hexdigest()}.npy"
+    for day, rows in data[["day", "search_id", "query", "title"]].groupby(
+        "day", sort=True
+    ):
+        path = _cache_path(folder, day, rows, config)
         if not path.exists():
             if encoder is None:
-                encoder = factory(folder)
+                encoder = encoder_type(folder)
             values = similarities(rows, encoder, progress=progress)
             with NamedTemporaryFile(dir=folder, delete=False) as tmp:
                 np.save(tmp, values, allow_pickle=False)
@@ -174,5 +223,5 @@ def semantic_features(data, folder, *, model="rubert", progress=False):
             raise ValueError(f"Некорректный кэш {path}")
         result.loc[rows.index] = values
         if progress:
-            print(f"День {day} — {len(rows)} показов.", flush=True)
+            print(f"В день {day} обработано {len(rows)} показов.", flush=True)
     return result

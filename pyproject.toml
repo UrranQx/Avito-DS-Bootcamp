@@ -1,7 +1,7 @@
 [project]
 name = "avito-ds-test"
 version = "0.1.0"
-description = "Search result ranking for the Avito DS task"
+description = "Ранжирование объявлений в поисковой выдаче Авито"
 requires-python = ">=3.12"
 dependencies = [
     "catboost>=1.2.10",
@@ -10,3 +10,20 @@ dependencies = [
     "pandas",
     "tokenizers==0.22.2",
 ]
+
+[dependency-groups]
+dev = ["ruff==0.17.4"]
+notebooks = [
+    "ipykernel",
+    "ipython",
+    "matplotlib",
+    "nbclient",
+    "nbformat",
+]
+
+[tool.ruff]
+extend-exclude = ["pack_submission.py", "catboost_info", "data"]
+force-exclude = true
+
+[tool.ruff.lint]
+extend-select = ["I"]

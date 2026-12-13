@@ -3,6 +3,7 @@
 import numpy as np
 import pandas as pd
 
+from .features import normalize_query, search_queries
 
 KEY_COLUMNS = ["day", "item_id", "query_key", "category", "price_band"]
 _GROUP_STATS = ["mature", "action_rate", "contact_rate", "actual_expected"]
@@ -11,18 +12,23 @@ GROUP_FEATURES = [f"{key}_{stat}" for key in ("cat", "band") for stat in _GROUP_
 ITEM_FEATURES = [f"{key}_{stat}" for key in ("item", "pair") for stat in _ITEM_STATS]
 
 
-def history_keys(rows):
+HISTORY_COLUMNS = GROUP_FEATURES + ITEM_FEATURES
+
+
+def history_keys(rows: pd.DataFrame) -> pd.DataFrame:
     """Ключи показа без меток. Восстанавливаем пропуски запроса только внутри выдачи."""
     keys = rows[["day", "item_id", "category"]].copy()
-    query = rows["query"].str.strip().replace("", pd.NA)
-    queries = query.groupby(rows.search_id, sort=False).first()
-    keys["query_key"] = rows.search_id.map(queries.str.lower().str.split().str.join(" "))
+    keys["query_key"] = rows.search_id.map(normalize_query(search_queries(rows)))
     price = rows.price
-    keys["price_band"] = np.floor(np.log2(price.where(price > 0))).mask(price.eq(0), -np.inf)
+    keys["price_band"] = np.floor(np.log2(price.where(price > 0))).mask(
+        price.eq(0), -np.inf
+    )
     return keys
 
 
-def historical_features(source, current, *, through, smoothing=20):
+def historical_features(
+    source: pd.DataFrame, current: pd.DataFrame, *, through: int, smoothing: int = 20
+) -> pd.DataFrame:
     """Строит признаки к началу периода current, источник ограничен днём through.
 
     source содержит history_keys, pctr и target для всех показов train.
@@ -56,7 +62,9 @@ def historical_features(source, current, *, through, smoothing=20):
         g["action_rate"] = numerator / (n + smoothing)
         g["contact_rate"] = (g.contacts + smoothing * contact_prior) / (n + smoothing)
         expected = g.p * scale + smoothing * prior
-        g["actual_expected"] = (numerator / expected.where(expected > 0)).where(n.notna())
+        g["actual_expected"] = (numerator / expected.where(expected > 0)).where(
+            n.notna()
+        )
         out = current[keys].join(g[fields], on=keys, how="left", validate="m:1")[fields]
         for field in set(fields) & set(counts):
             out[field] = out[field].fillna(0)
@@ -69,3 +77,18 @@ def historical_features(source, current, *, through, smoothing=20):
     item = aggregate(matches, ["item_id"], "item", _ITEM_STATS)
     pair = aggregate(matches, ["query_key", "item_id"], "pair", _ITEM_STATS)
     return pd.concat([category, band, item, pair], axis=1)
+
+
+def build_history(data: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """История к началу каждого дня train и отдельный срез для дня 4 без дня 3."""
+    source = history_keys(data).join(data[["target", "pctr"]])
+    history = pd.DataFrame(index=data.index, columns=HISTORY_COLUMNS, dtype="float32")
+    for day, group in source.groupby("day", sort=True):
+        values = historical_features(source, group[KEY_COLUMNS], through=int(day) - 1)
+        if not values.index.equals(group.index) or list(values) != HISTORY_COLUMNS:
+            raise ValueError("Нарушен порядок показов или исторических признаков")
+        history.loc[group.index] = values
+    gap = historical_features(
+        source, source.loc[source.day.eq(4), KEY_COLUMNS], through=2
+    )
+    return history, gap
